@@ -1,152 +1,208 @@
-
-⸻
-
-✅ 脚本设计要点
-	•	用 Python + Selenium + Requests + tqdm 实现。
-	•	用户手动登录（脚本只在登录后开始操作，不保存凭据）。
-	•	自动识别所有备份下载链接（从当前页面 DOM 里抓取）。
-	•	每个文件下载：
-	•	显示实时进度条。
-	•	下载失败自动重试（最多 3 次）。
-	•	每个下载之间等待 5 秒。
-	•	下载文件保存在当前目录下以日期命名的文件夹，例如 20251004/。
-	•	生成一个 download_log.txt，记录成功与失败。
-
-⸻
-
-✅ 使用前提
-	1.	已安装 Chrome 或 Edge。
-	2.	安装依赖：
-
-pip install selenium requests tqdm
-
-
-	3.	安装对应浏览器的驱动程序：
-
-# Chrome
-brew install chromedriver
-
-# Edge (如果使用 Edge)
-brew install --cask microsoft-edge
-brew install --cask microsoft-edge-driver
-
-
-
-⸻
-
-✅ 完整脚本示例：salesforce_backup_downloader.py
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
 
 import os
 import time
+import random
 import datetime
-import requests
-from tqdm import tqdm
+import sys
+from pathlib import Path
 from selenium import webdriver
 from selenium.webdriver.common.by import By
+from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 
-# === 配置部分 ===
-WAIT_AFTER_EACH_DOWNLOAD = 5      # 每个文件之间的等待秒数
-MAX_RETRY = 3                     # 下载失败重试次数
-DOWNLOAD_DIR = datetime.datetime.now().strftime("%Y%m%d")  # 文件夹名
-LOG_FILE = f"{DOWNLOAD_DIR}/download_log.txt"
+# ---------- 配置 ----------
+MAX_RETRY = 3
+WAIT_AFTER_SUCCESS = 5       # 下载成功后等待（秒）
+MIN_HUMAN_DELAY = 1.5
+MAX_HUMAN_DELAY = 4.5
+DOWNLOAD_TIMEOUT = 600       # 单文件下载超时（秒）
+LOG_NAME = "download_log.txt"
 
-# === 初始化 ===
-os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+# 如果想用你自己已登录的 profile（减少每次登录），可以设置：
+# USER_DATA_DIR = "/Users/you/Library/Application Support/Google/Chrome/Default"
+USER_DATA_DIR = None  # 或者设置成你的 Chrome 用户目录
 
+# Chrome driver 路径（如果已在 PATH，通常不需要手动设置）
+CHROMEDRIVER_PATH = None  # e.g. "/opt/homebrew/bin/chromedriver"
+
+# ---------- 初始化 ----------
+today = datetime.datetime.now().strftime("%Y%m%d")
+download_folder = Path.cwd() / today
+download_folder.mkdir(parents=True, exist_ok=True)
+log_path = download_folder / LOG_NAME
+
+# Chrome options: 设置下载目录并自动下载不弹窗
 chrome_options = Options()
 chrome_options.add_argument("--start-maximized")
+if USER_DATA_DIR:
+    chrome_options.add_argument(f"--user-data-dir={USER_DATA_DIR}")
 
-print("🚀 启动浏览器，请手动登录 Salesforce 备份页面。")
-driver = webdriver.Chrome(options=chrome_options)
+prefs = {
+    "download.default_directory": str(download_folder.resolve()),
+    "download.prompt_for_download": False,
+    "download.directory_upgrade": True,
+    "safebrowsing.enabled": True,
+}
+chrome_options.add_experimental_option("prefs", prefs)
 
-input("✅ 登录完成并进入备份下载页面后，按回车继续...")
+if CHROMEDRIVER_PATH:
+    service = Service(CHROMEDRIVER_PATH)
+    driver = webdriver.Chrome(service=service, options=chrome_options)
+else:
+    driver = webdriver.Chrome(options=chrome_options)
 
-# === 获取所有下载链接 ===
-links = driver.find_elements(By.XPATH, "//a[contains(@href, 'download')]")
-download_urls = [link.get_attribute("href") for link in links if link.get_attribute("href")]
+wait = WebDriverWait(driver, 30)
+actions = ActionChains(driver)
 
-print(f"🔗 共检测到 {len(download_urls)} 个备份文件。")
+print("请在打开的浏览器里手动登录 Salesforce 备份页面（若使用 profile，可跳过登录）。")
+input("登录并进入备份列表页面后，按回车继续...")
 
-# === 获取当前登录 session cookies ===
-cookies = {c['name']: c['value'] for c in driver.get_cookies()}
+# ---------- 识别下载链接（示例策略） ----------
+# 这里的选择器需要根据你的 Salesforce 页面实际结构调整。
+# 常见：下载按钮是 <a> 标签、或带有 aria-label / text 包含 "Download" / "ダウンロード"
+possible_selectors = [
+    "//a[contains(translate(text(),'DOWNLOAD','download'),'download') and @href]",
+    "//a[contains(@href,'/servlet/servlet.FileDownload') and @href]",
+    "//button[contains(translate(text(),'DOWNLOAD','download'),'download')]",
+    "//a[contains(@class,'download') and @href]",
+    "//a[contains(., 'ダウンロード') and @href]"
+]
 
-driver.quit()
-print("🧩 登录信息已保存，开始下载...")
+download_elements = []
+for sel in possible_selectors:
+    try:
+        elems = driver.find_elements(By.XPATH, sel)
+        download_elements.extend(elems)
+    except Exception:
+        pass
 
-# === 下载函数 ===
-def download_file(url, folder, session, log_lines):
-    local_filename = os.path.join(folder, url.split('/')[-1])
-    for attempt in range(1, MAX_RETRY + 1):
-        try:
-            with session.get(url, stream=True, timeout=120) as r:
-                r.raise_for_status()
-                total_size = int(r.headers.get('content-length', 0))
-                block_size = 1024
-                progress = tqdm(total=total_size, unit='iB', unit_scale=True, desc=local_filename)
-                with open(local_filename, 'wb') as f:
-                    for data in r.iter_content(block_size):
-                        progress.update(len(data))
-                        f.write(data)
-                progress.close()
-            log_lines.append(f"[SUCCESS] {url}\n")
-            print(f"✅ 下载完成: {local_filename}")
-            return True
-        except Exception as e:
-            print(f"⚠️ 第 {attempt} 次下载失败：{e}")
-            if attempt == MAX_RETRY:
-                log_lines.append(f"[FAILED] {url} ({e})\n")
-                return False
-            else:
-                time.sleep(3)  # 重试前等 3 秒
+# 去重并过滤不可见/不可点击元素
+unique = []
+seen = set()
+for el in download_elements:
+    try:
+        href = el.get_attribute("href") or el.get_attribute("data-url") or el.text
+        if not href:
+            continue
+        uid = (href, el.location.get('x',0), el.location.get('y',0))
+        if uid in seen:
+            continue
+        # 可见性检查
+        if not el.is_displayed():
+            continue
+        seen.add(uid)
+        unique.append(el)
+    except Exception:
+        continue
 
-# === 开始下载 ===
-session = requests.Session()
-for name, value in cookies.items():
-    session.cookies.set(name, value)
+print(f"检测到 {len(unique)} 个可能的下载元素（需要根据页面视图确认）。")
 
+# 如果没有检测到，尝试更保守的查找：寻找包含 "zip" 的链接
+if not unique:
+    links = driver.find_elements(By.XPATH, "//a[contains(@href,'.zip') or contains(@href,'.tar') or contains(@href,'.gz')]")
+    unique = [l for l in links if l.is_displayed()]
+    print(f"备用检测到 {len(unique)} 个下载链接（基于文件后缀）。")
+
+# ---------- 辅助函数 ----------
+def human_sleep():
+    t = random.uniform(MIN_HUMAN_DELAY, MAX_HUMAN_DELAY)
+    time.sleep(t)
+
+def wait_for_download_complete(folder: Path, before_files: set, timeout=DOWNLOAD_TIMEOUT):
+    """等待下载目录中新产生的完整文件（.crdownload消失或文件大小稳定）"""
+    start = time.time()
+    while time.time() - start < timeout:
+        current_files = set(folder.iterdir())
+        new = current_files - before_files
+        # 排除临时扩展名（Chrome 下载为 *.crdownload）
+        finished = []
+        for f in new:
+            if f.suffix == ".crdownload":
+                continue
+            # 额外检查：文件大小短时间内稳定
+            try:
+                size1 = f.stat().st_size
+                time.sleep(1)
+                size2 = f.stat().st_size
+                if size1 == size2 and size1 > 0:
+                    finished.append(f)
+            except Exception:
+                continue
+        if finished:
+            return finished  # 返回完成文件列表
+        time.sleep(1)
+    return []
+
+# ---------- 逐个下载（模拟人类操作） ----------
 log_lines = []
-for i, url in enumerate(download_urls, 1):
-    print(f"\n📦 [{i}/{len(download_urls)}] 开始下载：{url}")
-    success = download_file(url, DOWNLOAD_DIR, session, log_lines)
-    if success:
-        time.sleep(WAIT_AFTER_EACH_DOWNLOAD)
+for idx, el in enumerate(unique, start=1):
+    href = None
+    try:
+        href = el.get_attribute("href")
+    except Exception:
+        pass
+    name_hint = el.text.strip()[:80] or (href and href.split('/')[-1]) or f"item_{idx}"
+    print(f"\n[{idx}/{len(unique)}] 处理: {name_hint}")
 
-# === 写入日志 ===
-with open(LOG_FILE, "w", encoding="utf-8") as f:
+    success = False
+    for attempt in range(1, MAX_RETRY+1):
+        try:
+            # 人类行为：移动到元素、hover、微微抖动、随机等待
+            actions.move_to_element(el).perform()
+            # 轻微随机移动（模拟人手）
+            actions.move_by_offset(random.randint(-5,5), random.randint(-5,5)).perform()
+            human_sleep()
+
+            # 记录当前文件集合
+            before = set(download_folder.iterdir())
+
+            # 点击（如果是<a>，通常会触发下载；若是按钮可能打开另一个弹窗）
+            try:
+                el.click()
+            except Exception:
+                # 若 click 失败，尝试用 JS 来触发
+                driver.execute_script("arguments[0].click();", el)
+
+            print(f"点击已触发，等待下载开始... (尝试 {attempt}/{MAX_RETRY})")
+
+            # 等待下载完成或超时
+            finished = wait_for_download_complete(download_folder, before, timeout=DOWNLOAD_TIMEOUT)
+            if finished:
+                for f in finished:
+                    log_lines.append(f"[SUCCESS] {f.name} (source: {href})\n")
+                    print(f"✅ 下载完成: {f.name}")
+                success = True
+                break
+            else:
+                raise TimeoutError("下载超时或未检测到完成文件")
+
+        except Exception as e:
+            print(f"❗ 第 {attempt} 次尝试失败: {e}")
+            if attempt < MAX_RETRY:
+                backoff = 2 ** attempt + random.uniform(0.5, 2.5)
+                print(f"等待 {backoff:.1f}s 后重试...")
+                time.sleep(backoff)
+            else:
+                log_lines.append(f"[FAILED] {name_hint} (source: {href}) error: {e}\n")
+                print("⛔ 超过最大重试，跳过此文件。")
+
+    # 成功后等待固定间隔再处理下一个（并带随机抖动）
+    if success:
+        delay = WAIT_AFTER_SUCCESS + random.uniform(-1,1)
+        print(f"等待 {delay:.1f}s 后继续下一项...")
+        time.sleep(max(0.5, delay))
+    else:
+        # 失败也稍等
+        time.sleep(random.uniform(1.5, 4.0))
+
+# ---------- 写日志 ----------
+with open(log_path, "w", encoding="utf-8") as f:
     f.writelines(log_lines)
 
-print(f"\n📄 下载完成！日志已保存至：{LOG_FILE}")
-
-
-⸻
-
-✅ 使用说明
-	1.	打开终端，进入脚本所在目录：
-
-cd /Users/test/Downloads
-
-
-	2.	运行脚本：
-
-python3 salesforce_backup_downloader.py
-
-
-	3.	脚本会自动打开浏览器，让你登录 Salesforce 备份页面。
-	4.	登录成功后按 回车，脚本开始自动抓取下载链接并批量下载。
-
-⸻
-
-✅ 下载记录示例（download_log.txt）
-
-[SUCCESS] https://example.salesforce.com/backup/file1.zip
-[SUCCESS] https://example.salesforce.com/backup/file2.zip
-[FAILED]  https://example.salesforce.com/backup/file3.zip (ReadTimeout)
-
-
-⸻
-
-是否希望我再帮你优化成一个带图形界面（GUI）版本，比如点按钮「开始下载」的那种？适合非命令行用户。
+print(f"\n所有处理完成。日志保存在: {log_path}")
+driver.quit()
